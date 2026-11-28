@@ -28,3 +28,12 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+
+- Kipu's money logic lives in `src/lib/kipu/` as pure functions (`engine.ts` liquidity and mandate checks, `parser.ts` natural language, `agent.ts` decisions); screens only render and call the store. Why: one source of truth keeps every screen in sync and the rules testable (`src/test/kipu-engine.test.ts`).
+- Money moves only in `authorizeProposal`, reached from the user's tap on the proposal card; it re-checks the mandate. Why: human approval is mandatory, never execute from chat text or automatically.
+- UI talks to Kipu through the async functions in `src/lib/kipu/kipuService.ts`. Why: they are the swap point for a future n8n webhook or MCP server.
+- Screens render inside the phone frame; sheets use `components/kipu/BottomSheet.tsx` (absolute, not portalled). Why: portalled dialogs escape the device frame on desktop.
+- The active tab is the `tab` search param on `/`; app state is in-memory in `KipuProvider` and resets on reload. Why: it is a demo scenario with a reset button, not stored data.
+- All UI copy is in Spanish; the chat never shows suggested prompts or reply chips. Why: product requirement.
