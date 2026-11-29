@@ -1,4 +1,4 @@
-import { addDays, diffDays, formatDateShort, formatPct, money, round2 } from "./format";
+import { addDays, diffDays, floor2, formatDateShort, formatPct, money, round2 } from "./format";
 import type {
   Balances,
   Commitment,
@@ -57,6 +57,7 @@ export function createInitialState(): KipuState {
     history: [],
     messages: [{ id: "m-0", role: "kipu", text: GREETING }],
     seq: 1,
+    pending: null,
   };
 }
 
@@ -239,6 +240,40 @@ export function buildQuote(
     allowed: checks.every((c) => c.ok),
     coversDeficit: toAmount >= deficit - 0.005,
   };
+}
+
+export interface ConversionCapacity {
+  /** Most USD that can be converted to PEN right now without breaking any rule. */
+  maxUsd: number;
+  /** The rule that sets that ceiling. */
+  limit: "reserva" | "porcentaje" | "presupuesto" | "cambio";
+  byReserve: number;
+  byPct: number;
+  byBudget: number;
+}
+
+/** Same rules as buildQuote's checks, solved for the largest amount that passes them. */
+export function getConversionCapacity(state: KipuState): ConversionCapacity {
+  const { rules, balances } = state;
+  const usd = Math.max(0, balances.USD);
+  const byReserve = round2(Math.max(0, usd - rules.minReserveUsd));
+  const byPct = floor2((usd * rules.maxPctPerConversion) / 100);
+  const byBudget = round2(Math.max(0, rules.monthlyBudgetUsd - state.monthlyUsedUsd));
+  const deviation = (Math.abs(state.rate - state.referenceRate) / state.referenceRate) * 100;
+  if (deviation > rules.fxTolerancePct + 1e-9) {
+    return { maxUsd: 0, limit: "cambio", byReserve, byPct, byBudget };
+  }
+  let limit: ConversionCapacity["limit"] = "reserva";
+  let maxUsd = byReserve;
+  if (byPct < maxUsd) {
+    limit = "porcentaje";
+    maxUsd = byPct;
+  }
+  if (byBudget < maxUsd) {
+    limit = "presupuesto";
+    maxUsd = byBudget;
+  }
+  return { maxUsd: floor2(maxUsd), limit, byReserve, byPct, byBudget };
 }
 
 export function getLiquidityStatus(state: KipuState): LiquidityStatus {

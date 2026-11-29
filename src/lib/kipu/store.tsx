@@ -1,4 +1,14 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
+import { useServerFn } from "@tanstack/react-start";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 
 import {
   addUserMessage,
@@ -17,10 +27,14 @@ import {
   updateRules,
 } from "./engine";
 import { clockTime, executeConversion, interpretMessage } from "./kipuService";
+import { saveKipuState } from "./persistence.functions";
 import type { Commitment, Income, KipuState, Rules } from "./types";
+
+export type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 interface KipuStore {
   state: KipuState;
+  saveStatus: SaveStatus;
   sendMessage: (text: string) => Promise<void>;
   authorize: (proposalId: string) => Promise<void>;
   reject: (proposalId: string) => void;
@@ -37,12 +51,51 @@ interface KipuStore {
 const KipuContext = createContext<KipuStore | null>(null);
 
 /** Single source of truth: every screen reads and writes this state. */
-export function KipuProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<KipuState>(createInitialState);
+export function KipuProvider({
+  initialState,
+  children,
+}: {
+  /** The scenario this browser saved earlier; null starts the initial one. */
+  initialState: KipuState | null;
+  children: ReactNode;
+}) {
+  const [state, setState] = useState<KipuState>(() => initialState ?? createInitialState());
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const save = useServerFn(saveKipuState);
+
+  const stateRef = useRef(state);
+  const saveRef = useRef(save);
+  const lastQueued = useRef(state);
+  const revision = useRef(0);
+  const queue = useRef<Promise<void>>(Promise.resolve());
+
+  // Every change is saved shortly after it happens, one write at a time and in order.
+  useEffect(() => {
+    stateRef.current = state;
+    saveRef.current = save;
+    if (state === lastQueued.current) return;
+    setSaveStatus("saving");
+    const timer = setTimeout(() => {
+      lastQueued.current = state;
+      const rev = ++revision.current;
+      queue.current = queue.current.then(async () => {
+        if (rev !== revision.current) return;
+        let ok = false;
+        try {
+          ok = (await saveRef.current({ data: { state } })).ok;
+        } catch {
+          ok = false;
+        }
+        if (rev === revision.current) setSaveStatus(ok ? "saved" : "error");
+      });
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [state, save]);
 
   const sendMessage = useCallback(async (text: string) => {
     setState((s) => addUserMessage(s, text));
-    const intent = await interpretMessage(text, createInitialState().today);
+    const { today, pending } = stateRef.current;
+    const intent = await interpretMessage(text, today, pending);
     setState((s) => applyIntent(s, intent, clockTime()));
   }, []);
 
@@ -54,6 +107,7 @@ export function KipuProvider({ children }: { children: ReactNode }) {
   const store = useMemo<KipuStore>(
     () => ({
       state,
+      saveStatus,
       sendMessage,
       authorize,
       reject: (id) => setState((s) => rejectProposal(s, id, clockTime())),
@@ -66,7 +120,7 @@ export function KipuProvider({ children }: { children: ReactNode }) {
       updateRules: (patch) => setState((s) => updateRules(s, patch)),
       reset: () => setState(createInitialState()),
     }),
-    [state, sendMessage, authorize],
+    [state, saveStatus, sendMessage, authorize],
   );
 
   return <KipuContext.Provider value={store}>{children}</KipuContext.Provider>;

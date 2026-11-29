@@ -1,6 +1,22 @@
-import { buildQuote, getCoverage, getLiquidityStatus, getShortfalls } from "./engine";
+import {
+  buildQuote,
+  getConversionCapacity,
+  getCoverage,
+  getLiquidityStatus,
+  getShortfalls,
+} from "./engine";
 import { addDays, formatDateLong, formatDateShort, formatPct, money, round2 } from "./format";
-import type { ChatMessage, HistoryEntry, Intent, KipuState, Proposal, Quote } from "./types";
+import { normalize } from "./parser";
+import type {
+  ChangeIntent,
+  ChatMessage,
+  Commitment,
+  HistoryEntry,
+  Intent,
+  KipuState,
+  Proposal,
+  Quote,
+} from "./types";
 
 /** Kipu's decisions. Every function is pure: state in, new state out. */
 
@@ -84,7 +100,7 @@ function respondToSituation(state: KipuState, intro: string, time: string): Kipu
   if (quote.allowed) {
     return say(
       next,
-      `${intro} ${gap} Puedo cubrirlo convirtiendo ${money(quote.fromAmount, quote.from)}, dentro de tus reglas.`.trim(),
+      `${intro} ${gap} Puedo cubrirlo convirtiendo ${money(quote.fromAmount, quote.from)} a ${money(quote.toAmount, quote.to)} al tipo de cambio ${quote.rate.toFixed(2)}, dentro de tus reglas. Revisa la propuesta: solo se ejecuta si la autorizas.`.trim(),
       { proposalId: proposal.id },
     );
   }
@@ -107,79 +123,293 @@ function earliestIncome(state: KipuState) {
   return [...state.incomes].sort((a, b) => a.expectedDate.localeCompare(b.expectedDate))[0];
 }
 
-export function applyIntent(state: KipuState, intent: Intent, time: string): KipuState {
-  switch (intent.type) {
+/**
+ * For questions: answers, and if a commitment is uncovered either points to the proposal
+ * already waiting or raises one. A question never changes balances, dates or amounts.
+ */
+function answerWithAlert(state: KipuState, answer: string, time: string): KipuState {
+  const shortfall = getShortfalls(state)[0];
+  if (!shortfall) return say(state, answer);
+  const waiting = state.proposals.some(
+    (p) => p.commitmentId === shortfall.commitmentId && p.status === "pendiente",
+  );
+  if (!waiting) return respondToSituation(state, answer, time);
+  const concept =
+    state.commitments.find((c) => c.id === shortfall.commitmentId)?.concept.toLowerCase() ??
+    "compromiso";
+  return say(
+    state,
+    `${answer} El ${formatDateShort(shortfall.date)} te faltarían ${money(shortfall.amount, shortfall.currency)} para tu ${concept}; la propuesta para cubrirlo sigue en este chat, pendiente de tu decisión.`.trim(),
+  );
+}
+
+type Changed = { next: KipuState; done: string; hypo: string } | { missing: string };
+
+/** Applies a change to a copy of the state. Used both for real changes and for "what if". */
+function applyChange(state: KipuState, change: ChangeIntent): Changed {
+  switch (change.type) {
     case "shift_income": {
       const income = earliestIncome(state);
-      if (!income) return say(state, "No tienes ingresos esperados registrados para mover.");
-      const newDate = addDays(income.expectedDate, intent.days);
-      const next: KipuState = {
-        ...state,
-        incomes: state.incomes.map((i) =>
-          i.id === income.id ? { ...i, expectedDate: newDate } : i,
-        ),
+      if (!income) return { missing: "No tienes ingresos esperados registrados para mover." };
+      const shifted = addDays(income.expectedDate, change.days);
+      const newDate = shifted < state.today ? state.today : shifted;
+      return {
+        next: {
+          ...state,
+          incomes: state.incomes.map((i) =>
+            i.id === income.id ? { ...i, expectedDate: newDate } : i,
+          ),
+        },
+        done: `Entendido: «${income.concept}» pasa al ${formatDateLong(newDate)}.`,
+        hypo: `Si «${income.concept}» pasara al ${formatDateLong(newDate)},`,
       };
-      return respondToSituation(
-        next,
-        `Entendido: «${income.concept}» pasa al ${formatDateLong(newDate)}.`,
-        time,
-      );
     }
-    case "need_days":
-      return say(state, "¿Cuántos días cambia la fecha? Dime el número y recalculo tu flujo.");
     case "update_income": {
       const income = earliestIncome(state);
-      if (!income) return say(state, "No tienes ingresos esperados registrados para actualizar.");
+      if (!income) return { missing: "No tienes ingresos esperados registrados para actualizar." };
       const updated = {
         ...income,
-        amount: intent.amount ?? income.amount,
-        currency: intent.currency ?? income.currency,
-        expectedDate: intent.date ?? income.expectedDate,
+        amount: change.amount ?? income.amount,
+        currency: change.currency ?? income.currency,
+        expectedDate: change.date ?? income.expectedDate,
       };
-      const next: KipuState = {
-        ...state,
-        incomes: state.incomes.map((i) => (i.id === income.id ? updated : i)),
+      const what = `${money(updated.amount, updated.currency)} el ${formatDateLong(updated.expectedDate)}`;
+      return {
+        next: { ...state, incomes: state.incomes.map((i) => (i.id === income.id ? updated : i)) },
+        done: `Actualicé «${income.concept}»: ${what} (antes ${money(income.amount, income.currency)} el ${formatDateShort(income.expectedDate)}).`,
+        hypo: `Si «${income.concept}» fuera de ${what},`,
       };
-      return respondToSituation(
-        next,
-        `Actualicé «${income.concept}»: ${money(updated.amount, updated.currency)} el ${formatDateLong(updated.expectedDate)}.`,
+    }
+    case "add_commitment": {
+      const dueDate = change.dueDate ?? state.today;
+      const seq = state.seq + 1;
+      const what = `«${change.concept}» por ${money(change.amount, change.currency)} para el ${formatDateLong(dueDate)}`;
+      return {
+        next: {
+          ...state,
+          seq,
+          commitments: [
+            ...state.commitments,
+            {
+              id: `c-${seq}`,
+              concept: change.concept,
+              amount: change.amount,
+              currency: change.currency,
+              dueDate,
+              priority: "media",
+            },
+          ],
+        },
+        done: `Registré ${what}.`,
+        hypo: `Si sumaras ${what},`,
+      };
+    }
+  }
+}
+
+/** The commitment a question refers to, by name; the only one if there is just one. */
+function findCommitment(state: KipuState, text: string): Commitment | "none" | "ambiguous" {
+  if (state.commitments.length === 0) return "none";
+  const named = state.commitments.filter((c) =>
+    normalize(c.concept)
+      .split(" ")
+      .some((word) => word.length >= 4 && text.includes(word)),
+  );
+  if (named.length === 1 && named[0]) return named[0];
+  if (named.length === 0 && state.commitments.length === 1 && state.commitments[0]) {
+    return state.commitments[0];
+  }
+  return "ambiguous";
+}
+
+export function applyIntent(input: KipuState, intent: Intent, time: string): KipuState {
+  // Kipu asked something and the reply did not answer it: ask again, keep waiting.
+  if (input.pending && intent.type === "unknown") {
+    return say(
+      input,
+      input.pending.kind === "shift_days"
+        ? "No identifiqué el dato. Dime cuántos días cambia o la nueva fecha, por ejemplo «8 días» o «11 de diciembre»."
+        : "No identifiqué la fecha. Dímela así: «5 de diciembre» o «en 3 días».",
+    );
+  }
+  const state: KipuState = input.pending ? { ...input, pending: null } : input;
+
+  switch (intent.type) {
+    case "shift_income":
+    case "update_income":
+    case "add_commitment": {
+      if (intent.type === "add_commitment" && intent.dueDate === null) {
+        return say(
+          {
+            ...state,
+            pending: {
+              kind: "commitment_date",
+              concept: intent.concept,
+              amount: intent.amount,
+              currency: intent.currency,
+            },
+          },
+          `Anoto «${intent.concept}» por ${money(intent.amount, intent.currency)}. ¿Para qué fecha vence? Todavía no lo registro.`,
+        );
+      }
+      const result = applyChange(state, intent);
+      if ("missing" in result) return say(state, result.missing);
+      return respondToSituation(result.next, result.done, time);
+    }
+    case "what_if": {
+      const result = applyChange(state, intent.change);
+      if ("missing" in result) return say(state, result.missing);
+      const note = "Es solo un análisis: no cambié tus datos.";
+      const shortfall = getShortfalls(result.next)[0];
+      if (!shortfall) {
+        return say(state, `${result.hypo} tus compromisos seguirían cubiertos a tiempo. ${note}`);
+      }
+      const quote = buildQuote(result.next, shortfall.commitmentId);
+      if (!quote) return say(state, `${result.hypo} habría un faltante. ${note}`);
+      const gap = `te faltarían ${money(quote.deficit, quote.to)} para tu ${quote.concept.toLowerCase()} del ${formatDateShort(quote.dueDate)}.`;
+      const failed = quote.checks.filter((c) => !c.ok).map((c) => c.label.toLowerCase());
+      const fix = quote.allowed
+        ? `Se cubriría convirtiendo ${money(quote.fromAmount, quote.from)} al tipo de cambio ${quote.rate.toFixed(2)}, dentro de tus reglas.`
+        : `Tus reglas no permitirían cubrirlo con una conversión (${failed.join(", ")}).`;
+      return say(state, `${result.hypo} ${gap} ${fix} ${note}`);
+    }
+    case "what_if_incomplete":
+      return say(
+        state,
+        "Puedo simularlo sin cambiar nada, pero necesito el dato concreto: ¿cuántos días, qué fecha o qué monto?",
+      );
+    case "need_days":
+      return say(
+        { ...state, pending: { kind: "shift_days", direction: intent.direction } },
+        intent.direction === 1
+          ? "¿Cuántos días se retrasa, o cuál es la nueva fecha? Con ese dato recalculo tu flujo."
+          : "¿Cuántos días antes llegará, o en qué fecha? Con ese dato recalculo tu flujo.",
+      );
+    case "need_amount":
+      return say(
+        state,
+        "¿De cuánto es el gasto y en qué moneda, soles o dólares? Dime también la fecha de pago y lo registro.",
+      );
+    case "need_income_detail":
+      return say(
+        state,
+        "¿Qué cambia en tu ingreso: el monto o la fecha? Dime el nuevo valor y recalculo.",
+      );
+    case "balance": {
+      const { USD, PEN } = state.balances;
+      const total = round2(USD + PEN / state.rate);
+      const income = earliestIncome(state);
+      const expected = income
+        ? ` Tu ingreso esperado de ${money(income.amount, income.currency)} del ${formatDateShort(income.expectedDate)} aún no cuenta como disponible.`
+        : "";
+      return answerWithAlert(
+        state,
+        `Tienes ${money(USD, "USD")} y ${money(PEN, "PEN")} disponibles (saldos simulados). Juntos equivalen a ${money(total, "USD")} al tipo de cambio ${state.rate.toFixed(2)}.${expected}`,
         time,
       );
     }
-    case "add_commitment": {
-      const seq = state.seq + 1;
-      const next: KipuState = {
-        ...state,
-        seq,
-        commitments: [
-          ...state.commitments,
-          {
-            id: `c-${seq}`,
-            concept: intent.concept,
-            amount: intent.amount,
-            currency: intent.currency,
-            dueDate: intent.dueDate,
-            priority: "media",
-          },
-        ],
-      };
-      return respondToSituation(
-        next,
-        `Registré «${intent.concept}» por ${money(intent.amount, intent.currency)} para el ${formatDateLong(intent.dueDate)}.`,
+    case "rate":
+      return say(
+        state,
+        `El dólar está a ${state.rate.toFixed(2)} soles. Es un tipo de cambio simulado, no una cotización real. Tu tolerancia cambiaria es de ${formatPct(state.rules.fxTolerancePct)} frente a la referencia de ${state.referenceRate.toFixed(2)}.`,
+      );
+    case "commitments": {
+      if (state.commitments.length === 0) {
+        return say(state, "No tienes compromisos pendientes registrados.");
+      }
+      const coverage = getCoverage(state);
+      const list = [...state.commitments]
+        .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+        .map(
+          (c) =>
+            `${c.concept}, ${money(c.amount, c.currency)} el ${formatDateShort(c.dueDate)} (${formatPct(coverage[c.id]?.pct ?? 0)} cubierto hoy)`,
+        );
+      return answerWithAlert(
+        state,
+        `${list.length === 1 ? "Tu próximo compromiso" : "Tus próximos compromisos"}: ${list.join("; ")}.`,
         time,
+      );
+    }
+    case "incomes": {
+      if (state.incomes.length === 0) return say(state, "No tienes ingresos esperados registrados.");
+      const list = [...state.incomes]
+        .sort((a, b) => a.expectedDate.localeCompare(b.expectedDate))
+        .map(
+          (i) =>
+            `«${i.concept}», ${money(i.amount, i.currency)} el ${formatDateShort(i.expectedDate)} (${i.status})`,
+        );
+      return say(state, `Esperas: ${list.join("; ")}. No cuentan como saldo hasta que lleguen.`);
+    }
+    case "can_pay": {
+      const target = findCommitment(state, intent.text);
+      if (target === "none") return say(state, "No tienes compromisos registrados por pagar.");
+      if (target === "ambiguous") {
+        return say(
+          state,
+          `¿A cuál de tus compromisos te refieres? Tienes: ${state.commitments.map((c) => c.concept).join(", ")}.`,
+        );
+      }
+      const name = target.concept.toLowerCase();
+      const what = `${money(target.amount, target.currency)} el ${formatDateShort(target.dueDate)}`;
+      if (getShortfalls(state).some((s) => s.commitmentId === target.id)) {
+        return answerWithAlert(state, `Todavía no: hoy no alcanza para tu ${name} (${what}).`, time);
+      }
+      const cov = coverage100(state, target.id);
+      if (cov.pct >= 99.995) {
+        return answerWithAlert(
+          state,
+          `Sí. Tu ${name} (${what}) ya está cubierto al 100% con tu saldo disponible.`,
+          time,
+        );
+      }
+      const unconfirmed = state.incomes.some(
+        (i) => i.expectedDate <= target.dueDate && i.status === "pendiente",
+      );
+      return answerWithAlert(
+        state,
+        `Sí, a tiempo. Para tu ${name} (${what}) hoy tienes ${money(cov.covered, target.currency)}, el ${formatPct(cov.pct)}; el resto llega con tus ingresos esperados antes del vencimiento.${unconfirmed ? " Ojo: depende de un ingreso que aún no está confirmado." : ""}`,
+        time,
+      );
+    }
+    case "max_convert": {
+      const cap = getConversionCapacity(state);
+      const reserve = money(state.rules.minReserveUsd, "USD");
+      if (cap.limit === "cambio") {
+        return say(
+          state,
+          "Ahora no puedes convertir: el tipo de cambio se desvía de la referencia más de lo que toleras.",
+        );
+      }
+      const ruler =
+        cap.limit === "reserva"
+          ? `tu reserva mínima de ${reserve}`
+          : cap.limit === "porcentaje"
+            ? `tu tope de ${formatPct(state.rules.maxPctPerConversion)} del saldo por conversión`
+            : "tu presupuesto mensual";
+      const parts = `por reserva mínima ${money(cap.byReserve, "USD")}, por tope por conversión ${money(cap.byPct, "USD")} y por presupuesto mensual ${money(cap.byBudget, "USD")}`;
+      if (cap.maxUsd <= 0) {
+        return say(state, `Ahora no puedes convertir dólares sin romper tus reglas: lo impide ${ruler}.`);
+      }
+      return say(
+        state,
+        `Puedes convertir hasta ${money(cap.maxUsd, "USD")}, unos ${money(round2(cap.maxUsd * state.rate), "PEN")}, sin tocar ${reserve} de reserva. El límite lo pone ${ruler}; por separado: ${parts}.`,
       );
     }
     case "status": {
       const status = getLiquidityStatus(state);
-      if (status.shortfall) return respondToSituation(state, "", time);
-      return say(state, `${status.title}. ${status.detail}`);
+      return answerWithAlert(state, status.shortfall ? "" : `${status.title}. ${status.detail}`, time);
     }
+    case "unsupported_action":
+      return say(
+        state,
+        "No hago pagos ni transferencias desde el chat. Vigilo tu liquidez y preparo conversiones entre tus saldos, que solo se ejecutan cuando las autorizas en la tarjeta.",
+      );
     case "authorize_text":
       return say(
         state,
         state.proposals.some((p) => p.status === "pendiente")
           ? "Por seguridad no ejecuto nada desde el chat. Pulsa «Autorizar conversión» en la tarjeta para confirmar."
-          : "No hay ninguna conversión pendiente de autorizar.",
+          : "No hay ninguna conversión pendiente de autorizar. Solo preparo una cuando un compromiso queda descubierto, y siempre la autorizas tú en la tarjeta.",
       );
     case "reject_text":
       return say(
@@ -193,14 +423,18 @@ export function applyIntent(state: KipuState, intent: Intent, time: string): Kip
     case "help":
       return say(
         state,
-        "Vigilo tus pagos e ingresos. Si me cuentas un retraso o un gasto nuevo, recalculo y te propongo una conversión que tú autorizas.",
+        "Vigilo tus pagos e ingresos. Pregúntame por tus saldos, el tipo de cambio o tus compromisos; si me cuentas un retraso o un gasto nuevo, recalculo y te propongo una conversión que tú autorizas.",
       );
     case "unknown":
       return say(
         state,
-        "No identifiqué un cambio en tus finanzas. Reformúlalo indicando qué pago o ingreso cambia, y su fecha o monto.",
+        "No identifiqué un cambio ni una consulta sobre tus finanzas. Reformúlalo indicando qué pago o ingreso cambia, y su fecha o monto.",
       );
   }
+}
+
+function coverage100(state: KipuState, id: string): { covered: number; pct: number } {
+  return getCoverage(state)[id] ?? { covered: 0, pct: 0 };
 }
 
 /** When the user opens Kipu and something is uncovered, bring the solution without being asked. */

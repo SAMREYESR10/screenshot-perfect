@@ -1,5 +1,5 @@
 import { addDays, toISO } from "./format";
-import type { Currency, Intent } from "./types";
+import type { ChangeIntent, Currency, Intent, PendingQuestion } from "./types";
 
 /** Local natural-language engine: keyword and pattern matching, no network calls. */
 
@@ -50,7 +50,15 @@ export function normalize(raw: string): string {
     .trim();
 }
 
-function findDuration(t: string): { days: number; match: string } | null {
+interface Span {
+  index: number;
+  length: number;
+}
+
+const cut = (t: string, span: Span): string =>
+  `${t.slice(0, span.index)} ${t.slice(span.index + span.length)}`;
+
+function findDuration(t: string): ({ days: number } & Span) | null {
   const words = Object.keys(NUMBER_WORDS).join("|");
   const m = new RegExp(`\\b(\\d+|${words})\\s+(dias?|semanas?|mes(?:es)?)\\b`).exec(t);
   if (!m) return null;
@@ -59,22 +67,42 @@ function findDuration(t: string): { days: number; match: string } | null {
   const unit = m[2] ?? "";
   const factor = unit.startsWith("semana") ? 7 : unit.startsWith("mes") ? 30 : 1;
   if (n <= 0) return null;
-  return { days: n * factor, match: m[0] };
+  return { days: n * factor, index: m.index, length: m[0].length };
 }
 
-function findDate(t: string, today: string): { date: string; match: string } | null {
-  const m =
+function findDate(t: string, today: string): ({ date: string } & Span) | null {
+  const full =
     /\b(\d{1,2})\s*(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)\b/.exec(
       t,
     );
-  if (!m) return null;
-  const day = Number(m[1]);
-  const month = MONTH_INDEX[(m[2] ?? "").slice(0, 3)];
-  if (!month || day < 1 || day > 31) return null;
   const year = Number(today.slice(0, 4));
-  let date = toISO(year, month, day);
-  if (date < today) date = toISO(year + 1, month, day);
-  return { date, match: m[0] };
+  if (full) {
+    const day = Number(full[1]);
+    const month = MONTH_INDEX[(full[2] ?? "").slice(0, 3)];
+    if (!month || day < 1 || day > 31) return null;
+    let date = toISO(year, month, day);
+    if (date < today) date = toISO(year + 1, month, day);
+    return { date, index: full.index, length: full[0].length };
+  }
+  const relative = /\b(pasado manana|manana|hoy)\b/.exec(t);
+  if (relative) {
+    const days = relative[1] === "hoy" ? 0 : relative[1] === "manana" ? 1 : 2;
+    return { date: addDays(today, days), index: relative.index, length: relative[0].length };
+  }
+  // "el 10", "el día 10": the next time that day of the month comes around.
+  const dayOnly =
+    /\b(?:el|al)\s+(?:dia\s+)?(\d{1,2})\b(?!\s*(?:dias?|semanas?|mes(?:es)?|soles|sol|dolares|dolar|usd|pen|%|[.,]\d))/.exec(
+      t,
+    );
+  if (dayOnly) {
+    const day = Number(dayOnly[1]);
+    if (day < 1 || day > 31) return null;
+    const month = Number(today.slice(5, 7));
+    let date = toISO(year, month, day);
+    if (date < today) date = toISO(year, month + 1, day);
+    return { date, index: dayOnly.index, length: dayOnly[0].length };
+  }
+  return null;
 }
 
 function findAmount(t: string): { amount: number; currency: Currency | null } | null {
@@ -100,59 +128,159 @@ function findConcept(t: string): string {
       t,
     );
   const concept = (m?.[1] ?? "").trim();
-  if (!concept) return "Nuevo compromiso";
-  return concept.charAt(0).toUpperCase() + concept.slice(1);
+  if (concept) return concept.charAt(0).toUpperCase() + concept.slice(1);
+  if (/gasto (adicional|extra|imprevisto)/.test(t)) return "Gasto adicional";
+  return "Nuevo compromiso";
 }
 
-export function parseMessage(raw: string, today: string): Intent {
-  const t = normalize(raw);
+/**
+ * Turns a message into an intent. Order matters: an answer to a question Kipu asked,
+ * then changes to the data, then questions (which never change anything), then requests
+ * to execute.
+ */
+export function parseMessage(
+  raw: string,
+  today: string,
+  pending: PendingQuestion | null = null,
+): Intent {
+  const t = normalize(raw).replace(/^[¿¡\s]+/, "");
   if (!t) return { type: "unknown" };
 
   const duration = findDuration(t);
-  const date = findDate(t, today);
-  let rest = t;
-  if (duration) rest = rest.replace(duration.match, " ");
-  if (date) rest = rest.replace(date.match, " ");
+  let rest = duration ? cut(t, duration) : t;
+  const date = findDate(rest, today);
+  if (date) rest = cut(rest, date);
+  // "USD 800 en lugar de USD 1,200": the figure being replaced is not the new amount.
+  rest = rest.replace(/\b(en lugar de|en vez de)\b[^.;?!]*/g, " ");
   const amount = findAmount(rest);
 
-  const isDelay = /(retras|atras|demor|tardar|\btarda\b|pospon|postpon|posterg|aplaz)/.test(t);
-  const isAdvance = /(adelant|anticip)/.test(t);
+  const isDelay =
+    /(retras|atras|demor|tardar|\btarda\b|pospon|postpon|posterg|aplaz|despues de lo (previsto|esperado|acordado)|mas tarde|(dias?|semanas?) despues)/.test(
+      t,
+    );
+  const isAdvance =
+    /(adelant|anticip|antes de lo (previsto|esperado|planeado|acordado)|mas temprano|(dias?|semanas?) antes)/.test(
+      t,
+    );
   const commitmentCue =
-    /(\bdebo\b|tengo que pagar|tendre que pagar|nuevo (gasto|compromiso|pago)|nueva (deuda|obligacion|cuenta)|agrega|anade|registra)/.test(
+    /(\bdebo\b|tengo que pagar|tendre que pagar|\bgastos?\b|nuevo (compromiso|pago)|nueva (deuda|obligacion|cuenta)|agrega|anade|registra)/.test(
       t,
     );
   const incomeCue = /(cliente|ingreso|cobr|me pag|recibir|factura|deposit|transferencia)/.test(t);
+  const leadingQuestion =
+    /^(cuanto|cuanta|cuantos|cuantas|cuando|cual|cuales|como|que|puedo|podre|podria|a como|a cuanto|me alcanza|hay|es|esta)\b/.test(
+      t,
+    );
+  const hypothetical =
+    /\b(que pasa(ria)? si|que sucede(ria)? si|y si|supon|suponiendo|imagina|en caso de que|si (mi|el|la|un|una|me|se|llega|recibo|tengo|debo))\b/.test(
+      t,
+    );
+  const hasCue = isDelay || isAdvance || commitmentCue || incomeCue;
 
-  if ((isDelay || isAdvance) && !commitmentCue) {
-    if (duration) return { type: "shift_income", days: isDelay ? duration.days : -duration.days };
-    if (date) return { type: "update_income", amount: null, currency: null, date: date.date };
-    return { type: "need_days" };
+  if (pending && !hasCue && !leadingQuestion && !hypothetical) {
+    if (pending.kind === "shift_days") {
+      const bare = /^(\d{1,3})$/.exec(t);
+      const days = duration?.days ?? (bare ? Number(bare[1]) : 0);
+      if (days > 0) return { type: "shift_income", days: days * pending.direction };
+      if (date) return { type: "update_income", amount: null, currency: null, date: date.date };
+    } else {
+      const dueDate = date?.date ?? (duration ? addDays(today, duration.days) : null);
+      if (dueDate) {
+        return {
+          type: "add_commitment",
+          concept: pending.concept,
+          amount: pending.amount,
+          currency: pending.currency,
+          dueDate,
+        };
+      }
+    }
   }
 
-  if (commitmentCue && amount) {
-    return {
-      type: "add_commitment",
-      concept: findConcept(t),
-      amount: amount.amount,
-      currency: amount.currency ?? "PEN",
-      dueDate: date?.date ?? addDays(today, duration?.days ?? 7),
-    };
+  const change = (): ChangeIntent | Intent | null => {
+    if ((isDelay || isAdvance) && !commitmentCue) {
+      if (duration) return { type: "shift_income", days: isDelay ? duration.days : -duration.days };
+      if (date) return { type: "update_income", amount: null, currency: null, date: date.date };
+      return { type: "need_days", direction: isDelay ? 1 : -1 };
+    }
+    if (commitmentCue) {
+      if (amount) {
+        return {
+          type: "add_commitment",
+          concept: findConcept(t),
+          amount: amount.amount,
+          currency: amount.currency ?? "PEN",
+          dueDate: date?.date ?? (duration ? addDays(today, duration.days) : null),
+        };
+      }
+      if (!leadingQuestion) return { type: "need_amount" };
+    }
+    if (incomeCue && (amount || date)) {
+      return {
+        type: "update_income",
+        amount: amount?.amount ?? null,
+        currency: amount?.currency ?? null,
+        date: date?.date ?? null,
+      };
+    }
+    if (incomeCue && /(cambi|otro monto|menos de lo|mas de lo|distint)/.test(t)) {
+      return { type: "need_income_detail" };
+    }
+    return null;
+  };
+
+  if (hypothetical) {
+    const c = change();
+    if (c) {
+      const concrete =
+        c.type === "shift_income" ||
+        c.type === "update_income" ||
+        (c.type === "add_commitment" && c.dueDate !== null);
+      return concrete ? { type: "what_if", change: c } : { type: "what_if_incomplete" };
+    }
+  } else if (!leadingQuestion) {
+    const c = change();
+    if (c) return c;
   }
 
-  if (incomeCue && (amount || date)) {
-    return {
-      type: "update_income",
-      amount: amount?.amount ?? null,
-      currency: amount?.currency ?? null,
-      date: date?.date ?? null,
-    };
+  if (/(cuanto .*(convertir|cambiar)|maximo .*(convertir|cambiar)|puedo convertir)/.test(t)) {
+    return { type: "max_convert" };
   }
-
+  if (
+    /(tipo de cambio|cotizacion|\btasa\b|(cuanto|como|a como|a cuanto) (esta|vale|cuesta|anda|va) el (dolar|sol)|precio del dolar|dolar hoy)/.test(
+      t,
+    )
+  ) {
+    return { type: "rate" };
+  }
+  if (
+    /(compromiso|vencimiento|que (tengo que|debo) pagar|cuanto (tengo que|debo) pagar|proximos pagos|mis pagos|mis deudas|que pagos)/.test(
+      t,
+    )
+  ) {
+    return { type: "commitments" };
+  }
+  if (/(cuando .*(pag|cobr|llega|recib)|ingresos? (esperad|pendiente)|proximos? ingresos?|mis ingresos)/.test(t)) {
+    return { type: "incomes" };
+  }
+  if (/(puedo pagar|podre pagar|podria pagar|me alcanza|alcanza para|llego a pagar|puedo cubrir)/.test(t)) {
+    return { type: "can_pay", text: t };
+  }
+  if (
+    /(cuanto (dinero |plata |saldo )?tengo(?! que)|\bsaldos?\b|cuantos (dolares|soles) tengo|que tengo en (mi|la) cuenta|cuanto hay en)/.test(
+      t,
+    )
+  ) {
+    return { type: "balance" };
+  }
+  if (/\b(transfiere|transferir|envia|enviale|manda|mandale|deposita|retira)\b/.test(t)) {
+    return { type: "unsupported_action" };
+  }
   if (/(rechaz|cancel|no quiero|no conviertas|no lo hagas)/.test(t)) return { type: "reject_text" };
   if (/(autoriz|aprueb|apruebo|confirm|hazlo|conviert|procede|ejecuta|adelante)/.test(t)) {
     return { type: "authorize_text" };
   }
-  if (/(como (estoy|voy|va)|estado|resumen|liquidez|saldo|cubiert|alcanza|me falta|deficit)/.test(t)) {
+  if (/(como (estoy|voy|va|ando)|estado|resumen|liquidez|cubiert|me falta|deficit|situacion)/.test(t)) {
     return { type: "status" };
   }
   if (/^(hola|buenas|buenos|hey|que tal)/.test(t)) return { type: "greeting" };

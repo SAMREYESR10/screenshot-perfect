@@ -24,7 +24,7 @@ const NAV: { tab: Tab; label: string; icon: typeof Home }[] = [
 ];
 
 export function KipuApp({ tab }: { tab: Tab }) {
-  const { state, reset, greetOnOpen } = useKipu();
+  const { state, saveStatus, reset, greetOnOpen } = useKipu();
   const navigate = useNavigate();
   const [chatOpen, setChatOpen] = useState(false);
   const [editing, setEditing] = useState<Editing | null>(null);
@@ -44,6 +44,15 @@ export function KipuApp({ tab }: { tab: Tab }) {
       <div className="flex shrink-0 items-center gap-2 px-4 py-1.5">
         <p className="min-w-0 flex-1 text-[10px] leading-tight text-muted-foreground">
           {PROTOTYPE_NOTE}
+          {saveStatus !== "idle" ? (
+            <span role="status" className="block">
+              {saveStatus === "saving"
+                ? "Guardando cambios…"
+                : saveStatus === "saved"
+                  ? "Cambios guardados (datos simulados)"
+                  : "No se pudieron guardar los cambios"}
+            </span>
+          ) : null}
         </p>
         <button
           type="button"

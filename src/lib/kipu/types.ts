@@ -107,7 +107,13 @@ export interface KipuState {
   history: HistoryEntry[];
   messages: ChatMessage[];
   seq: number;
+  /** A clarification Kipu asked and is waiting on; the next message may answer it. */
+  pending: PendingQuestion | null;
 }
+
+export type PendingQuestion =
+  | { kind: "shift_days"; direction: 1 | -1 }
+  | { kind: "commitment_date"; concept: string; amount: number; currency: Currency };
 
 export type Level = "verde" | "ambar" | "rojo";
 
@@ -125,18 +131,35 @@ export interface DayPoint {
   balances: Balances;
 }
 
-export type Intent =
+/** Messages that change the user's data. */
+export type ChangeIntent =
   | { type: "shift_income"; days: number }
-  | { type: "need_days" }
   | { type: "update_income"; amount: number | null; currency: Currency | null; date: string | null }
   | {
       type: "add_commitment";
       concept: string;
       amount: number;
       currency: Currency;
-      dueDate: string;
-    }
+      /** null when the user gave no date: Kipu asks before registering anything. */
+      dueDate: string | null;
+    };
+
+export type Intent =
+  | ChangeIntent
+  /** "¿Qué pasa si…?": analysed on a copy, the user's data is not touched. */
+  | { type: "what_if"; change: ChangeIntent }
+  | { type: "what_if_incomplete" }
+  | { type: "need_days"; direction: 1 | -1 }
+  | { type: "need_amount" }
+  | { type: "need_income_detail" }
+  | { type: "balance" }
+  | { type: "rate" }
+  | { type: "commitments" }
+  | { type: "incomes" }
+  | { type: "can_pay"; text: string }
+  | { type: "max_convert" }
   | { type: "status" }
+  | { type: "unsupported_action" }
   | { type: "authorize_text" }
   | { type: "reject_text" }
   | { type: "greeting" }

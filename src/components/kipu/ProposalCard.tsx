@@ -71,7 +71,7 @@ export function ProposalCard({
   if (proposal.status !== "pendiente") {
     const label =
       proposal.status === "ejecutada"
-        ? "Conversión ejecutada"
+        ? "Conversión simulada ejecutada"
         : proposal.status === "rechazada"
           ? "Propuesta rechazada"
           : "Propuesta reemplazada por una más reciente";

@@ -2,6 +2,9 @@ import type { Currency } from "./types";
 
 export const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 100;
 
+/** Rounds down to cents, so a computed ceiling never exceeds the limit it comes from. */
+export const floor2 = (n: number): number => Math.floor(n * 100 + 1e-6) / 100;
+
 export function formatNumber(n: number, decimals = 2): string {
   const fixed = Math.abs(n).toFixed(decimals);
   const parts = fixed.split(".");
