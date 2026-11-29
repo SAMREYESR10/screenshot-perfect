@@ -9,6 +9,7 @@ import {
   rejectProposal,
 } from "./agent";
 import {
+  buildQuote,
   createInitialState,
   removeCommitment,
   removeIncome,
@@ -16,7 +17,7 @@ import {
   saveIncome,
   updateRules,
 } from "./engine";
-import { clockTime, executeConversion, interpretMessage } from "./kipuService";
+import { clockTime, executeConversion, interpretMessage, validateDemoQuote } from "./kipuService";
 import type { Commitment, Income, KipuState, Rules } from "./types";
 
 interface KipuStore {
@@ -47,9 +48,28 @@ export function KipuProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const authorize = useCallback(async (proposalId: string) => {
-    const receipt = await executeConversion(proposalId);
-    setState((s) => authorizeProposal(s, receipt.proposalId, receipt.time));
-  }, []);
+    const proposal = state.proposals.find((p) => p.id === proposalId && p.status === "pendiente");
+    if (!proposal) return;
+    const quote = buildQuote(state, proposal.commitmentId, proposal.customFromAmount);
+    if (!quote || !quote.allowed) {
+      setState((s) => authorizeProposal(s, proposalId, clockTime()));
+      return;
+    }
+    try {
+      const validation = await validateDemoQuote(state, quote);
+      const receipt = await executeConversion(proposalId);
+      setState((s) => {
+        const current = s.proposals.find((p) => p.id === proposalId && p.status === "pendiente");
+        if (!current) return s;
+        const latest = buildQuote(s, current.commitmentId, current.customFromAmount);
+        if (JSON.stringify(latest) !== JSON.stringify(quote)) return s;
+        const next = authorizeProposal(s, receipt.proposalId, receipt.time);
+        return { ...next, seq: next.seq + 1, messages: [...next.messages, { id: `m-${next.seq + 1}`, role: "kipu", text: validation }] };
+      });
+    } catch (error) {
+      setState((s) => ({ ...s, seq: s.seq + 1, messages: [...s.messages, { id: `m-${s.seq + 1}`, role: "kipu", text: "No se ejecutó la simulación: " + (error instanceof Error ? error.message : "Error de conexión") }] }));
+    }
+  }, [state]);
 
   const store = useMemo<KipuStore>(
     () => ({
