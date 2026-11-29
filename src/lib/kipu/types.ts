@@ -136,6 +136,8 @@ export type Intent =
       currency: Currency;
       dueDate: string;
     }
+  | { type: "balances" }
+  | { type: "exchange_rate" }
   | { type: "status" }
   | { type: "authorize_text" }
   | { type: "reject_text" }

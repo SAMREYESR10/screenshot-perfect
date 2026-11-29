@@ -130,3 +130,29 @@ describe("reglas del mandato", () => {
     expect(buildQuote(updateRules(base, { monthlyBudgetUsd: 300 }), "c-1")?.allowed).toBe(false);
   });
 });
+
+describe("consultas de solo lectura en el chat", () => {
+  it("reconoce preguntas sobre el tipo de cambio", () => {
+    expect(parseMessage("¿Cuánto está el dólar?", TODAY)).toEqual({ type: "exchange_rate" });
+    expect(parseMessage("A cómo está el USD", TODAY)).toEqual({ type: "exchange_rate" });
+  });
+
+  it("reconoce preguntas sobre los saldos", () => {
+    expect(parseMessage("¿Cuánto tengo en mi cuenta?", TODAY)).toEqual({ type: "balances" });
+    expect(parseMessage("Muéstrame mis saldos disponibles", TODAY)).toEqual({ type: "balances" });
+  });
+
+  it("responde consultas sin modificar las finanzas", () => {
+    const initial = createInitialState();
+    const rateAnswer = applyIntent(initial, parseMessage("¿Cuánto está el dólar?", TODAY), "09:41");
+    expect(rateAnswer.messages.at(-1)?.text).toContain("1 USD = 3.60 PEN");
+    expect(rateAnswer.messages.at(-1)?.text).toContain("no es una cotización en tiempo real");
+    expect(rateAnswer.balances).toEqual(initial.balances);
+    expect(rateAnswer.incomes).toEqual(initial.incomes);
+
+    const balanceAnswer = applyIntent(initial, parseMessage("¿Cuánto tengo en mi cuenta?", TODAY), "09:42");
+    expect(balanceAnswer.messages.at(-1)?.text).toContain("USD 1,000.00");
+    expect(balanceAnswer.messages.at(-1)?.text).toContain("PEN 400.00");
+    expect(balanceAnswer.balances).toEqual(initial.balances);
+  });
+});
